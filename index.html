@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Attention-aware 3D viewer (prototype)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #101418; color: #e8edf2; font-family: system-ui, Arial, sans-serif; overflow: hidden; }
+  canvas#gl { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #panel { position: fixed; top: 12px; left: 12px; width: 300px; background: rgba(16,20,24,.88); border: 1px solid #2b3540; border-radius: 10px; padding: 12px; font-size: 14px; z-index: 5; }
+  #panel button { margin: 4px 4px 4px 0; padding: 7px 10px; border-radius: 6px; border: 0; background: #2f6fed; color: #fff; cursor: pointer; }
+  #panel button:disabled { background: #3a4450; cursor: default; }
+  #panel label { display: block; margin: 6px 0; }
+  #status { margin: 8px 0; color: #9fb3c8; min-height: 36px; }
+  #task { font-size: 22px; font-weight: 700; margin: 8px 0 2px; }
+  #cond { font-size: 13px; color: #ffd23f; margin-bottom: 6px; }
+  #results { font-size: 13px; color: #c9d6e2; white-space: pre-line; }
+  #dot { position: fixed; width: 22px; height: 22px; border-radius: 50%; background: #ffd23f; border: 3px solid #fff; transform: translate(-50%, -50%); display: none; z-index: 6; }
+  #gaze { position: fixed; width: 14px; height: 14px; border-radius: 50%; background: rgba(255, 80, 80, .75); transform: translate(-50%, -50%); display: none; pointer-events: none; z-index: 6; }
+  #cam { position: fixed; right: 12px; bottom: 12px; width: 160px; border-radius: 8px; opacity: .85; transform: scaleX(-1); z-index: 5; }
+  .label { position: fixed; transform: translate(-50%, -50%); font-weight: 800; font-size: 20px; color: #fff; text-shadow: 0 1px 4px #000; pointer-events: none; z-index: 4; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<video id="cam" autoplay playsinline muted></video>
+<div id="dot"></div>
+<div id="gaze"></div>
+
+<div id="panel">
+  <strong>Attention-aware 3D viewer</strong>
+  <div id="status">Step 1: start the camera.</div>
+  <button id="btnCam">1. Start camera</button>
+  <button id="btnCal" disabled>2. Calibrate</button>
+  <label><input type="checkbox" id="auto" checked> Auto-alternate plain / adaptive every 10 tasks</label>
+  <label><input type="checkbox" id="adaptive"> Adaptive cue ON (pulses the target when gaze drifts)</label>
+  <label><input type="checkbox" id="showGaze" checked> Show estimated gaze dot</label>
+  <div id="task"></div>
+  <div id="cond"></div>
+  <div id="results"></div>
+  <button id="btnCsv" disabled>Download CSV</button>
+  <button id="btnClear" disabled>Clear data</button>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+const BLOCK = 10;          // tasks per condition block when auto-alternate is on
+const GAZE_HIT = 0.10;     // gaze counts as "on the target" within 10% of screen width
+
+const $ = (id) => document.getElementById(id);
+const video = $("cam"), statusEl = $("status"), taskEl = $("task"), condEl = $("cond"), resultsEl = $("results");
+const dotEl = $("dot"), gazeEl = $("gaze");
+
+// ---------- 3D scene: eight moving spheres whose letters get shuffled after every correct click ----------
+const canvas = $("gl");
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x101418);
+const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
+camera.position.set(0, 0, 7);
+scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+const sun = new THREE.DirectionalLight(0xffffff, 1.1);
+sun.position.set(3, 4, 5);
+scene.add(sun);
+
+const group = new THREE.Group();
+group.position.x = 1.2;   // shifts the scene right so the control panel does not cover it
+scene.add(group);
+const LETTERS = "ABCDEFGH".split("");
+const colors = [0xe4572e, 0x29a3a3, 0xf2c14e, 0x7b6bd6, 0x4caf50, 0xe91e8c, 0x2196f3, 0xff9800];
+const anchors = [[-3.3, 1.4], [-1.1, 1.4], [1.1, 1.4], [3.3, 1.4], [-3.3, -1.4], [-1.1, -1.4], [1.1, -1.4], [3.3, -1.4]];
+const parts = anchors.map((a, i) => {
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.62, 32, 24), new THREE.MeshStandardMaterial({ color: colors[i] }));
+  mesh.userData = { anchor: a, phase: Math.random() * 6.28, sx: 0.4 + Math.random() * 0.5, sy: 0.4 + Math.random() * 0.5, amp: 0.4 };
+  group.add(mesh);
+  const label = document.createElement("div");
+  label.className = "label";
+  document.body.appendChild(label);
+  mesh.userData.label = label;
+  return mesh;
+});
+function shuffleLetters() {
+  const a = [...LETTERS];
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  parts.forEach((p, i) => { p.userData.letter = a[i]; p.userData.label.textContent = a[i]; });
+}
+shuffleLetters();
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener("resize", resize);
+resize();
+
+// ---------- webcam and face landmarks ----------
+let landmarker = null, lastVideoTime = -1;
+let latestFeat = null;
+
+async function startCamera() {
+  statusEl.textContent = "Step A: asking for the camera. Click Allow in the browser prompt.";
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+  video.srcObject = stream;
+  await video.play();
+  statusEl.textContent = "Step B: camera is on. Loading the face tracking files (needs internet)...";
+  const fileset = await FilesetResolver.forVisionTasks(WASM);
+  statusEl.textContent = "Step C: downloading the face model. This can take a minute on a slow connection...";
+  const make = (delegate) => FaceLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: MODEL, delegate },
+    runningMode: "VIDEO",
+    numFaces: 1,
+  });
+  try {
+    landmarker = await make("GPU");
+  } catch (e) {
+    console.warn("GPU failed, trying CPU", e);
+    statusEl.textContent = "Step C: GPU not available, trying CPU...";
+    landmarker = await make("CPU");
+  }
+  statusEl.textContent = "Camera ready. Step 2: calibrate. Sit about 50 to 60 cm away, face a light, keep your head still.";
+  $("btnCam").disabled = true;
+  $("btnCal").disabled = false;
+}
+
+// Eye features: where the iris sits inside each eye (0 to 1), averaged over both eyes.
+function eyeFeatures(lm) {
+  const R = { outer: lm[33], inner: lm[133], top: lm[159], bot: lm[145], iris: lm[468] };
+  const L = { inner: lm[362], outer: lm[263], top: lm[386], bot: lm[374], iris: lm[473] };
+  const hx = (e) => (e.iris.x - Math.min(e.outer.x, e.inner.x)) / Math.abs(e.outer.x - e.inner.x);
+  const hy = (e) => (e.iris.y - e.top.y) / (e.bot.y - e.top.y);
+  return [(hx(R) + hx(L)) / 2, (hy(R) + hy(L)) / 2];
+}
+
+function detect() {
+  if (!landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = landmarker.detectForVideo(video, performance.now());
+  latestFeat = res.faceLandmarks && res.faceLandmarks[0] ? eyeFeatures(res.faceLandmarks[0]) : null;
+}
+
+// ---------- calibration: 5 dots, then a least-squares affine map from eye features to screen ----------
+let map = null;
+let calibrating = false, calSamples = [];
+const calPoints = [[0.5, 0.5], [0.1, 0.5], [0.9, 0.5], [0.5, 0.12], [0.5, 0.88]];
+let calError = null;
+
+function solve3(M, b) {
+  const A = M.map((r, i) => [...r, b[i]]);
+  for (let i = 0; i < 3; i++) {
+    let p = i;
+    for (let r = i + 1; r < 3; r++) if (Math.abs(A[r][i]) > Math.abs(A[p][i])) p = r;
+    [A[i], A[p]] = [A[p], A[i]];
+    for (let r = i + 1; r < 3; r++) {
+      const f = A[r][i] / A[i][i];
+      for (let c = i; c < 4; c++) A[r][c] -= f * A[i][c];
+    }
+  }
+  const x = [0, 0, 0];
+  for (let i = 2; i >= 0; i--) {
+    let s = A[i][3];
+    for (let c = i + 1; c < 3; c++) s -= A[i][c] * x[c];
+    x[i] = s / A[i][i];
+  }
+  return x;
+}
+function fitAffine(F, T) {
+  const ATA = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], ATt = [0, 0, 0];
+  F.forEach((f, i) => {
+    const a = [1, f[0], f[1]];
+    for (let r = 0; r < 3; r++) {
+      ATt[r] += a[r] * T[i];
+      for (let c = 0; c < 3; c++) ATA[r][c] += a[r] * a[c];
+    }
+  });
+  for (let i = 0; i < 3; i++) ATA[i][i] += 1e-9;
+  return solve3(ATA, ATt);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function calibrate() {
+  calibrating = true;
+  $("btnCal").disabled = true;
+  const feats = [];
+  for (let i = 0; i < calPoints.length; i++) {
+    const [fx, fy] = calPoints[i];
+    dotEl.style.display = "block";
+    dotEl.style.left = fx * innerWidth + "px";
+    dotEl.style.top = fy * innerHeight + "px";
+    statusEl.textContent = `Look at the yellow dot (${i + 1}/${calPoints.length}). Keep your head still.`;
+    await sleep(1200);
+    calSamples = [];
+    await sleep(1500);
+    if (calSamples.length < 5) { statusEl.textContent = "Face not detected. Check the light and try again."; dotEl.style.display = "none"; calibrating = false; $("btnCal").disabled = false; return; }
+    const mean = [0, 1].map((k) => calSamples.reduce((s, f) => s + f[k], 0) / calSamples.length);
+    feats.push(mean);
+  }
+  dotEl.style.display = "none";
+  map = { x: fitAffine(feats, calPoints.map((p) => p[0])), y: fitAffine(feats, calPoints.map((p) => p[1])) };
+  const errs = feats.map((f, i) => {
+    const px = map.x[0] + map.x[1] * f[0] + map.x[2] * f[1];
+    const py = map.y[0] + map.y[1] * f[0] + map.y[2] * f[1];
+    return Math.hypot((px - calPoints[i][0]) * innerWidth, (py - calPoints[i][1]) * innerHeight) / innerWidth * 100;
+  });
+  calError = errs.reduce((a, b) => a + b, 0) / errs.length;
+  calibrating = false;
+  $("btnCal").disabled = false;
+  $("btnCsv").disabled = false;
+  $("btnClear").disabled = false;
+  if ($("auto").checked) $("adaptive").checked = Math.random() < 0.5; // random starting condition
+  statusEl.textContent = `Calibrated. Mean calibration error: ${calError.toFixed(1)}% of screen width. Click the sphere with the letter in the task.`;
+  newTask();
+}
+
+// ---------- gaze estimate and drift detection ----------
+let gx = 0.5, gy = 0.5, driftSince = null, cueUntil = 0, cuesThisTask = 0;
+function updateGaze() {
+  if (!map || !latestFeat) return;
+  const px = map.x[0] + map.x[1] * latestFeat[0] + map.x[2] * latestFeat[1];
+  const py = map.y[0] + map.y[1] * latestFeat[0] + map.y[2] * latestFeat[1];
+  gx += 0.25 * (Math.min(1.2, Math.max(-0.2, px)) - gx);
+  gy += 0.25 * (Math.min(1.2, Math.max(-0.2, py)) - gy);
+  gazeEl.style.display = $("showGaze").checked ? "block" : "none";
+  gazeEl.style.left = gx * innerWidth + "px";
+  gazeEl.style.top = gy * innerHeight + "px";
+  const inside = gx > 0.2 && gx < 0.95 && gy > 0.1 && gy < 0.9; // "on the scene" zone
+  const now = performance.now();
+  if (inside) driftSince = null;
+  else if (driftSince === null) driftSince = now;
+  else if (now - driftSince > 1500 && now > cueUntil && $("adaptive").checked && targetLetter) {
+    cueUntil = now + 1500; cuesThisTask++; driftSince = null;
+  }
+}
+
+// ---------- the "find the letter" task: letters shuffle after each correct click ----------
+let targetLetter = null, taskStart = 0, errors = 0, gazeHitMs = null;
+const log = []; // { n, condition, letter, ms, gazeMs, errors, cues }
+const targetPart = () => parts.find((p) => p.userData.letter === targetLetter);
+
+function newTask() {
+  const choices = LETTERS.filter((l) => l !== targetLetter);
+  targetLetter = choices[Math.floor(Math.random() * choices.length)];
+  taskEl.textContent = `Find: ${targetLetter}`;
+  const inBlock = log.length % BLOCK;
+  condEl.textContent = `Condition: ${$("adaptive").checked ? "ADAPTIVE" : "PLAIN"}  |  task ${inBlock + 1} of ${BLOCK} in this block  |  total done: ${log.length}`;
+  taskStart = performance.now(); errors = 0; cuesThisTask = 0; gazeHitMs = null;
+}
+const ray = new THREE.Raycaster();
+canvas.addEventListener("click", (ev) => {
+  if (!map || !targetLetter) return;
+  ray.setFromCamera(new THREE.Vector2((ev.clientX / innerWidth) * 2 - 1, -(ev.clientY / innerHeight) * 2 + 1), camera);
+  const hit = ray.intersectObjects(parts)[0];
+  if (!hit) return;
+  if (hit.object.userData.letter === targetLetter) {
+    log.push({ n: log.length + 1, condition: $("adaptive").checked ? "adaptive" : "plain", letter: targetLetter, ms: Math.round(performance.now() - taskStart), gazeMs: gazeHitMs, errors, cues: cuesThisTask });
+    if ($("auto").checked && log.length % BLOCK === 0) {
+      $("adaptive").checked = !$("adaptive").checked;
+      statusEl.textContent = `Block finished. Now switching to the ${$("adaptive").checked ? "ADAPTIVE" : "PLAIN"} condition.`;
+    }
+    showResults();
+    shuffleLetters();   // the clicked sphere gets a new letter, and another sphere takes the old one
+    newTask();
+  } else errors++;
+});
+function showResults() {
+  const lines = ["adaptive", "plain"].map((c) => {
+    const r = log.filter((l) => l.condition === c);
+    if (!r.length) return `${c}: no tasks yet`;
+    const mean = r.reduce((s, l) => s + l.ms, 0) / r.length;
+    const g = r.filter((l) => l.gazeMs !== null);
+    const gm = g.length ? (g.reduce((s, l) => s + l.gazeMs, 0) / g.length / 1000).toFixed(2) + " s" : "n/a";
+    const err = r.reduce((s, l) => s + l.errors, 0);
+    return `${c}: ${r.length} tasks, mean click ${(mean / 1000).toFixed(2)} s, mean first gaze on target ${gm}, ${err} wrong clicks`;
+  });
+  resultsEl.textContent = lines.join("\n");
+}
+$("btnCsv").onclick = () => {
+  const rows = ["task,condition,letter,click_ms,first_gaze_on_target_ms,wrong_clicks,cues", ...log.map((l) => `${l.n},${l.condition},${l.letter},${l.ms},${l.gazeMs === null ? "" : l.gazeMs},${l.errors},${l.cues}`)];
+  rows.push(`# calibration error percent of screen width,${calError === null ? "" : calError.toFixed(2)}`);
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([rows.join("\n")], { type: "text/csv" }));
+  a.download = "gaze_viewer_results.csv";
+  a.click();
+};
+$("btnClear").onclick = () => { log.length = 0; resultsEl.textContent = ""; if (map) newTask(); };
+
+// ---------- main loop ----------
+const tmp = new THREE.Vector3();
+function loop(t) {
+  requestAnimationFrame(loop);
+  detect();
+  if (calibrating && latestFeat) calSamples.push(latestFeat);
+  updateGaze();
+  group.rotation.y = Math.sin(t / 3000) * 0.2;
+  const tp = map && targetLetter ? targetPart() : null;
+  parts.forEach((p) => {
+    const u = p.userData;
+    p.position.set(u.anchor[0] + Math.sin((t / 1000) * u.sx + u.phase) * u.amp, u.anchor[1] + Math.cos((t / 1000) * u.sy + u.phase) * u.amp, 0);
+    const cueOn = tp === p && performance.now() < cueUntil;
+    p.scale.setScalar(cueOn ? 1 + 0.18 * Math.sin(t / 90) : 1);
+    p.material.emissive.setHex(cueOn ? 0x555555 : 0x000000);
+    p.getWorldPosition(tmp).project(camera);
+    u.label.style.left = ((tmp.x + 1) / 2) * innerWidth + "px";
+    u.label.style.top = ((1 - tmp.y) / 2) * innerHeight + "px";
+    if (p === tp && gazeHitMs === null && latestFeat) {
+      const sx = ((tmp.x + 1) / 2) * innerWidth, sy = ((1 - tmp.y) / 2) * innerHeight;
+      if (Math.hypot(gx * innerWidth - sx, gy * innerHeight - sy) / innerWidth < GAZE_HIT) gazeHitMs = Math.round(performance.now() - taskStart);
+    }
+  });
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(loop);
+
+$("btnCam").onclick = () => startCamera().catch((e) => { statusEl.textContent = "Camera or model error: " + e.message; });
+$("btnCal").onclick = () => calibrate();
+</script>
+</body>
+</html>
